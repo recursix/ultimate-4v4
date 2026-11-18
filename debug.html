@@ -80,7 +80,7 @@ button,input,select{font:inherit;color:inherit}
 .banner .hint{margin:0;font-size:13px}
 .banner .btn{padding:4px 10px;font-size:13px}
 .board.dead svg{filter:saturate(.45) brightness(.92);transition:filter .3s}
-@media (max-width:600px){ .banner{padding:3px 8px;gap:0 8px} .banner .btn{padding:2px 8px;font-size:12px} .banner b{font-size:16px} .banner .hint{font-size:11.5px} .board.dead .clock{opacity:0} .board.dead::after{bottom:22px;font-size:11px} }
+@media (max-width:600px){ html.simple .clock{display:none} .banner{padding:3px 8px;gap:0 8px} .banner .btn{padding:2px 8px;font-size:12px} .banner b{font-size:16px} .banner .hint{font-size:11.5px} .board.dead .clock{opacity:0} .board.dead::after{bottom:22px;font-size:11px} }
 .board.dead::after{content:"NOT LIVE";position:absolute;right:10px;bottom:30px;font-family:var(--f-display);font-weight:700;letter-spacing:.2em;font-size:13px;color:#fff;opacity:.7;pointer-events:none}
 .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
 /* two builds: the public page (html.simple) hides the debug tools; the full page hides the simple guide */
@@ -230,8 +230,8 @@ button.row{cursor:pointer} button.row:hover,.row.hl{border-color:var(--you)}
 </div>
 
 <script src="sim.js?v=b5f471e7"></script>
-<script src="engine.js?v=a6d92315"></script>
-<script src="game.js?v=d64f3bc4"></script>
+<script src="engine.js?v=91f24965"></script>
+<script src="game.js?v=420c4152"></script>
 <script>
 (() => {
 const G = window.UltiGame, SIM = window.UltiSim, ENG = window.UltiEngine;
@@ -359,6 +359,8 @@ function tintBody(svg, tm, burst, reserve) {
 }
 matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { teamCols = null; });
 
+// figures are drawn at body size: shoulders ~0.9 m, the distance at which players bump (game.js BODY)
+const FIG = 0.65;
 function figure(t, dn){
   if (dn) return `<path class="arm" d="M.2 -.35L1.25 -.5M.2 .35L1.25 .5"/><rect class="sh" x="-1.25" y="-.42" width="1.75" height=".84" rx=".42"/><circle class="hd" cx=".55" r=".44"/>`;
   const arms = t === 'D' ? `<path class="arm" d="M0 -.6L.72 -.88M0 .6L.72 .88"/>` : '';
@@ -377,6 +379,7 @@ let S = null, ctrl = -1, focus = 2, hist = [], hi = 0, evals = [], drag = null, 
 /* ---------- scenarios: built-in + playbook steps ---------- */
 function loadScenarios(plays){
   scen = {};
+  scen['s:start'] = { title: 'Start of the game (own goal line)', start: true };
   for (const [k, v] of Object.entries(G.SCENARIOS)) scen['s:' + k] = { title: v.title, holder: v.holder, pos: v.pos, stall: 0, vary: true };
   scen['s:random'] = { title: 'Random spot on the field', random: true };
   for (const p of plays || []) {
@@ -392,9 +395,9 @@ function loadScenarios(plays){
     (pb.length ? `<optgroup label="From the playbook">${pb.map(([k, v]) => `<option value="${k}">${esc(v.title)}</option>`).join('')}</optgroup>` : '');
 }
 function newGame(){
-  const base = scen[$('#scen').value] || scen['s:restart'], seed = Math.floor(Math.random() * 1e6) + 1;
+  const base = scen[$('#scen').value] || scen['s:start'], seed = Math.floor(Math.random() * 1e6) + 1;
   // built-in starts vary a little on every reset; playbook steps start exactly as drawn
-  const sc = base.random ? G.randomSetup(seed) : base.vary ? G.varied(base, seed) : base;
+  const sc = base.start ? G.startSetup(seed) : base.random ? G.randomSetup(seed) : base.vary ? G.varied(base, seed) : base;
   S = G.create(sc, { seed, dice: $('#dice').value });
   S.evalNow = G.evalNow(S);
   anim = null; doneAt = null;
@@ -565,8 +568,8 @@ function draw(){
     // energy shows on the body itself: a low reserve drains the colour toward grey, a low burst darkens the head
     if (!dn) body = tintBody(body, tm, E, s.reserve ? s.reserve[i] : 1);
     const tx = dn && s.lay[i] ? [r2(Math.cos(face[i]) * .55), r2(Math.sin(face[i]) * .55)] : [r2(Math.cos(face[i] || 0) * .1), r2(Math.sin(face[i] || 0) * .1)];
-    o += `<g class="pl ${tm}${dn ? ' down' : ''}" data-i="${i}" transform="translate(${f2(P)})"><circle r="1.1" fill="transparent"/>` + body + (me ? `<text x="${tx[0]}" y="${tx[1]}">${LABELS[pid]}</text>` : '') +   // only the selected player is named on the field
-      (me ? `<circle class="you-ring${drag && drag.i === i ? ' live' : ''}" r="1.45"/>` : '') + `</g>`;
+    o += `<g class="pl ${tm}${dn ? ' down' : ''}" data-i="${i}" transform="translate(${f2(P)})"><circle r="1.1" fill="transparent"/><g transform="scale(${FIG})">` + body + '</g>' + (me ? `<text x="${tx[0]}" y="${tx[1]}">${LABELS[pid]}</text>` : '') +   // only the selected player is named on the field
+      (me ? `<circle class="you-ring${drag && drag.i === i ? ' live' : ''}" r="1.1"/>` : '') + `</g>`;
     const m = s.macro[i];
     const lbl = dn ? 'on the ground, getting up' : drag && drag.i === i ? (drag.jog ? 'jogging (recovering)' : E < 0.25 ? 'tired: cruise speed' : 'sprinting') : m && m.label && m.kind !== 'set' && m.kind !== 'hold' ? m.label : '';
     if (s.flash && s.flash.i === i && s.t - s.flash.t < 1.6 && s.t >= s.flash.t) o += `<text class="pickflash" x="${r2(P[0])}" y="${r2(P[1] - 1.5)}">PICK!</text>`;
@@ -594,7 +597,7 @@ function draw(){
   let D, h = 1;
   if (s.holder >= 0) {   // in the right hand: beside the body on the right of where they face (screen y points down), a little forward
     const Hh = X(s.pos[s.holder]), m = animMem[s.holder], a = face[s.holder] || 0, fw = [Math.cos(a), Math.sin(a)], rt = [-fw[1], fw[0]];
-    D = m && m.rhand ? [Hh[0] + m.rhand[0], Hh[1] + m.rhand[1]] : [Hh[0] + .58 * rt[0] + .22 * fw[0], Hh[1] + .58 * rt[1] + .22 * fw[1]];
+    D = m && m.rhand ? [Hh[0] + FIG * m.rhand[0], Hh[1] + FIG * m.rhand[1]] : [Hh[0] + FIG * (.58 * rt[0] + .22 * fw[0]), Hh[1] + FIG * (.58 * rt[1] + .22 * fw[1])];
   }
   else if (s.flight && s.flight.pickup) { D = X(s.flight.B); h = 0.2; }
   else if (s.flight) {
@@ -605,7 +608,7 @@ function draw(){
   }
   else if (s.done && s.done.at) { D = X(s.done.at); h = 0.2; }
   else D = X(s.pos[0]);
-  const sc = 1 + Math.max(0, h - 1) / 6;
+  const sc = 0.8 * (1 + Math.max(0, h - 1) / 6);   // a little larger than life, in step with the body-size figures
   // A disc in the air is drawn tilted: seen from above, a banked disc is an ellipse, narrow across its line
   // of flight. Flat throws are nearly level, around and inside-out throws bank, a hammer or scoober flies
   // upside down and nearly on edge before it flattens out, a blade stays on edge.

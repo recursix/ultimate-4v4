@@ -10,7 +10,7 @@
   const FIELD = { L: 30, W: 18, ez: 3, brick: 2 };
   const L = FIELD.L, W = FIELD.W, GOAL_X = L - FIELD.ez;
   const SUB = 0.05, DECIDE = 0.5, STALL = 8;
-  let LOOK = 0.4;   // s after a catch before an AI thrower can release (secure the disc, first look)
+  let LOOK = 0.4; const SURE_K = 1.0;   // s after a catch before an AI thrower can release (secure the disc, first look)
   let PREVIEW = false;   // the page sets this: the thrower's options are read from the catch so they can always be shown (headless runs skip it)
   const PIDS = ['O1', 'O2', 'O3', 'O4', 'D1', 'D2', 'D3', 'D4'];
   const LABELS = { O1: 'H1', O2: 'H2', O3: 'C1', O4: 'C2', D1: 'D1', D2: 'D2', D3: 'D3', D4: 'D4' };
@@ -233,7 +233,7 @@
   // a defender you placed stays parked until the next throw; an offensive player for USER_HOLD seconds
   const userHeld = (s, i) => s.macro[i].kind === 'user' && (s.macro[i].live ? (i < 4 || s.holder >= 0) : i >= 4 ? s.holder >= 0 : s.t - s.macro[i].since < USER_HOLD);
 
-  const SET_R = 2.5, DOUBLE_R = 3;   // a defender this close to the thrower is set like a mark; the double-team radius
+  const SET_R = 2.5, DOUBLE_R = 3, RECV_READ = 0.35;   // RECV_READ: s for a receiver to read a throw they weren't running onto (as engine.js)   // a defender this close to the thrower is set like a mark; the double-team radius
   const discPoint = s => s.holder >= 0 ? s.pos[s.holder] : s.flight.B;
   const value = (s, pos, vel, holder, stall) => ENG.ready() ? ENG.value(pos || s.pos, vel || s.vel, holder == null ? s.holder : holder, Math.min(7.5, stall == null ? s.stall : stall)) : 0.5;
 
@@ -413,10 +413,11 @@
   // Lead a running receiver: aim each throw type at where they will be when it arrives.
   function leadLines(s, i, n) {
     const out = [], A = s.pos[s.holder], P = s.pos[i], V = s.vel[i], defs = defsOf(s, A);
-    const PRIOR = { flat: 1, push: 1, float: .97, io: .92, oi: .92, high: .9, hammer: .9, scoober: .9, blade: .85, huck: .95, laser: .95, loft: .93 };
+    const PRIOR = ENG.PRIOR;
     for (const type of SIM.TYPE_ORDER) for (const side of [1, -1]) {
       // the catch spot depends on the flight time, which depends on the spot: one fixed-point step is enough
-      const tf = SIM.trajectory(type, A, add(P, mul(V, 0.6)), side).flight;
+      let tf = 0.6;
+      for (let k = 0; k < 3; k++) tf = SIM.trajectory(type, A, clampF(add(P, mul(V, tf)), 0.4), side).flight;
       const B = clampF(add(P, mul(V, tf)), 0.4);
       const r = SIM.evalThrow({ A, B, defs, field: FIELD, arc: 1 }, type, side); if (!r || !r.inBounds) continue;   // usual arc: the lead timing assumes it
       let v1 = 1;
@@ -434,18 +435,54 @@
   // engine's fixed grid of lead spots can't follow). Keep one line per receiver and area.
   function addLeads(s, lines, ctrl) {
     let all = lines.filter(l => !(ctrl >= 0 && ctrl < 4 && ctrl !== s.holder && PIDS.indexOf(l.to) === ctrl));
-    for (let i = 0; i < 4; i++) if (i !== s.holder && (i === ctrl || len(s.vel[i]) > 2.5) && !(s.down[i] > 0)) all = all.concat(leadLines(s, i));
+    // lead a runner only when you see their run clearly (a glimpse at the edge of your view lags behind their turns)
+    const clear = i => !s._believed || !s.belief || s.belief.vis[i] === 2;
+    for (let i = 0; i < 4; i++) if (i !== s.holder && (i === ctrl || (len(s.vel[i]) > 2.5 && clear(i))) && !(s.down[i] > 0)) all = all.concat(leadLines(s, i));
     if (COMM.on) for (let i = 0; i < 4; i++) { const it = i !== s.holder && !(s.down[i] > 0) && freshIntent(s, i); if (it) all = all.concat(intentLines(s, i, it.T)); }
     all.sort((a, b) => b.q - a.q);
     const out = [];
     for (const l of all) if (!out.some(o => o.to === l.to && dist(o.B, l.B) < 2.5)) out.push(l);
     return out.slice(0, 6);
   }
+  // The thrower decides from a belief. Picking the best of many options favours the ones where the belief happens
+  // to be off in the thrower's favour, so each option is re-checked with every defender moved toward the throw by
+  // how unsure the thrower is of them (sharp view, periphery, or not seen for a while), and keeps the lower chance.
+  function sureOf(s, d, age) {
+    const b = s.belief, H = s.pos[s.holder], r = dist(s.pos[d], H), vis = b.vis[d];
+    if (vis === 2) return PERC.sigC + PERC.sigCr * r + 0.15 * age;
+    if (vis === 1) return PERC.sigP + PERC.sigPr * r + 0.3 * age;
+    return Math.min(3, 1 + 2.5 * (s.t - b.seen[d]));   // not seen: they could be anywhere they could have run
+  }
+  function robust(s, lines, age) {
+    if (!s._believed || !s.belief || !PERC.on) return lines;
+    const A = s.pos[s.holder], base = defsOf(s, A), unsure = [4, 5, 6, 7].map(d => SURE_K * sureOf(s, d, age || 0));
+    lines = lines.filter(l => {
+      if (l.told) return true;
+      const ri = PIDS.indexOf(l.to), vis = s.belief.vis[ri], R = s.pos[ri], V = s.vel[ri], sp = len(V), d = dist(R, l.B);
+      if (vis === 0 || (vis === 1 && d > 1.5)) return false;   // no throws to a teammate you can't see, no leads on a glimpse
+      // can they get there? (a receiver not already running onto the spot has to read the throw first)
+      const along = d > 1e-6 ? (V[0] * (l.B[0] - R[0]) + V[1] * (l.B[1] - R[1])) / d : 0, onRun = d < 1 || (sp > 2.5 && along > 0.8 * sp);
+      return (onRun ? 0.1 : RECV_READ) + SIM.tRunFrom(d, along, capOf(s, ri)) <= l.throw.flight + 0.1;
+    });
+    for (const l of lines) {
+      const B = l.B, ux = B[0] - A[0], uy = B[1] - A[1], L2 = ux * ux + uy * uy || 1;
+      const defs = base.map((D, k) => {
+        const P = D.pos; let u = ((P[0] - A[0]) * ux + (P[1] - A[1]) * uy) / L2; u = Math.max(0.15, Math.min(1, u));
+        const Q = [A[0] + u * ux, A[1] + u * uy], g = dist(P, Q), m = Math.min(unsure[k], Math.max(0, g - 0.3));
+        return m > 0.05 ? Object.assign({}, D, { pos: add(P, mul(sub(Q, P), m / g)) }) : D;
+      });
+      const t = l.throw, r = SIM.evalThrow({ A, B, defs, field: FIELD, arc: t.arc }, t.type, t.side);
+      const p2 = r ? r.p : 0;
+      if (p2 < l.p) { l.pSeen = l.p; l.p = p2; l.q = t.goal ? p2 : p2 * l.vAfter; }
+    }
+    return lines.sort((a, b) => b.q - a.q);
+  }
   function analyseThrower(s, ctrl) {
     const now = searchThrows(s); if (!now) return null;
-    now.lines = rankThrows(addLeads(s, now.lines, ctrl), OP(s));
+    now.lines = rankThrows(robust(s, addLeads(s, now.lines, ctrl), 0), OP(s));
     const c = holdRollout(s), later = searchThrows(c);
-    const laterLines = later ? rankThrows(addLeads(c, later.lines, ctrl), OP(s)) : [];
+    if (s._believed) { c._believed = true; c.belief = s.belief; c.holder = s.holder; }
+    const laterLines = later ? rankThrows(robust(c, addLeads(c, later.lines, ctrl), DECIDE), OP(s)) : [];
     now.later = laterLines[0] || null;
     now.holdQ = now.later ? now.later.reg : 0;      // value of holding = best throw available in 0.5 s
     now.bestNow = now.lines[0] ? now.lines[0].reg : 0;
@@ -462,6 +499,10 @@
     s.flight = { from: s.holder, recv: r, B: line.B.slice(), A: s.pos[s.holder].slice(), t0: s.t, dur: t.flight, p: t.p, ok, name: t.name, th: t, q: line.q,
       mark: PIDS.indexOf(SIM.markOf(s.pos[s.holder], defPos)), tried: [], stall0: s.stall };
     s.flight.set = [4, 5, 6, 7].filter(i => i !== s.flight.mark && dist(s.pos[i], s.flight.A) < SET_R);
+    { // a receiver already running onto the spot (or told by eye contact) goes at once; anyone else reads the throw first
+      const R = s.pos[r], v = s.vel[r], sp = len(v), d = dist(R, line.B), along = d > 1e-6 ? (v[0] * (line.B[0] - R[0]) + v[1] * (line.B[1] - R[1])) / d : 0;
+      s.flight.read = d < 1 || (sp > 2.5 && along > 0.8 * sp) || (s.comm && freshIntent(s, r)) ? 0.1 : RECV_READ;
+    }
     if (COMM.on && dist(s.flight.A, s.flight.B) > 18) commOf(s).upAt = s.t + 0.2;   // a huck: the defense calls "Up!"
     if (s.comm) { s.flight.told = !!freshIntent(s, r); s.comm.intent = []; s.comm.wait = []; s.comm.want = []; s.comm.point = null; }
     if (!ok) {   // off target: lands out of the receiver's reach, a little to one side
@@ -646,7 +687,11 @@
       if (i < 4) {
         const m = s.macro[i];
         if (i === s.holder) { s.tgt[i] = s.pos[i].slice(); continue; }
-        if (s.flight && s.flight.recv === i) { s.tgt[i] = s.flight.B.slice(); continue; }
+        if (s.flight && s.flight.recv === i) {   // reads the throw, then goes; an off-target throw is chased where it's really going once it shows
+          const f = s.flight, te = s.t - f.t0;
+          if (te >= (f.read || 0)) s.tgt[i] = (f.miss && te >= Math.max(f.read || 0, 0.3) ? f.miss : f.B).slice();
+          continue;
+        }
         if (userHeld(s, i)) { s.tgt[i] = m.target.slice(); continue; }
         if (m.target && m.kind !== 'set') { s.tgt[i] = m.kind === 'clear' && s.holder >= 0 ? keepOut(m.target, Hd, OP(s).keep) : m.target.slice(); continue; }
         s.tgt[i] = roles(s).dump === i ? dumpHome(Hd, OP(s)) : setSpot(s, i, Hd);
@@ -1057,7 +1102,7 @@
   // the state as the thrower sees it (only positions and speeds differ)
   function believed(s) {
     if (!s.belief || s.belief.holder !== s.holder) return s;
-    return Object.assign({}, s, { pos: s.belief.pos.map(p => p.slice()), vel: s.belief.vel.map(v => v.slice()), tgt: s.tgt.map(p => p.slice()) });
+    return Object.assign({}, s, { _believed: true, pos: s.belief.pos.map(p => p.slice()), vel: s.belief.vel.map(v => v.slice()), tgt: s.tgt.map(p => p.slice()) });
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -1267,7 +1312,6 @@
   // Scenarios
   // ---------------------------------------------------------------------------------------------
   const SCENARIOS = {
-    restart: { title: 'Restart from our endzone', holder: 'O1', pos: { O1: [2.6, 10.5], O2: [3.4, 6.2], O3: [11.5, 10], O4: [18.5, 6.5], D1: [3.3, 9.3], D2: [4.4, 6.9], D3: [10.6, 11.0], D4: [17.6, 7.4] } },
     ho: { title: 'Midfield 2-2 box', holder: 'O1', pos: { O1: [8, 5.5], O2: [8, 12.5], O3: [18, 4.5], O4: [18.5, 13], D1: [8.7, 4.4], D2: [8.9, 12.0], D3: [17.2, 5.3], D4: [17.7, 13.7] } },
     sideline: { title: 'Trapped on the sideline', holder: 'O1', pos: { O1: [13, 16], O2: [9.5, 11.5], O3: [19, 14.5], O4: [19.5, 7.5], D1: [13.6, 14.8], D2: [10.3, 12.2], D3: [19.5, 15.2], D4: [18.7, 8.2] } },
     endzone: { title: 'Endzone: disc 6 m out', holder: 'O1', pos: { O1: [21, 9], O2: [17.5, 6.5], O3: [27, 9.5], O4: [24.5, 16.2], D1: [21.7, 7.9], D2: [18.4, 7.1], D3: [25.9, 10.0], D4: [24.2, 15.2] } },
@@ -1290,6 +1334,9 @@
   }
   // A fresh formation anywhere on the field: disc somewhere in play, a dump behind, two cutters in a
   // stack downfield (sometimes split), defenders on the open side of their player and a mark on the force.
+  // Start of the game: the disc on the offense's own goal line, the same formation as a line-up after a goal
+  // (dump ~5 m off on the break side, two cutters in a stack or split)
+  function startSetup(seed) { const rand = rng(seed * 6007 + 11); return randomSetup(seed, [FIELD.ez, 5 + rand() * 8]); }
   function randomSetup(seed, H0) {
     const rand = rng(seed * 7919 + 3), U = (a, b) => a + rand() * (b - a);
     const H = H0 ? H0.slice() : [U(3, 20), U(2, 16)];
@@ -1310,6 +1357,6 @@
   }
 
   const setPatience = o => { Object.assign(PATIENCE, o); }, setLook = v => { LOOK = v; }, setPreview = v => { PREVIEW = !!v; };
-  const api = { setPreview, userHold, COMM, setComm, userCall, setUser, userGo, userThrow, sAtTime, cutTag, setTeamParams, TDEF, setExplore, _move: move, MOVE, setPerception, PERC, setSideHook, setPatience, setLook, GAME_TO, setupGo, discIn, nextPossession, varied, randomSetup, HOLD_GAIN, setRisk, VTOP, VCRUISE, VJOG, capOf, RISK, PRIOR_W, rankThrows, think, placed, FIELD, PIDS, LABELS, PLAY, SCENARIOS, STALL, create, advance, snapshot, restore, evalNow, rankOffense, rankDefense, searchThrows, throwTo, release, discPoint, value };
+  const api = { startSetup, _defsOf: defsOf, setPreview, userHold, COMM, setComm, userCall, setUser, userGo, userThrow, sAtTime, cutTag, setTeamParams, TDEF, setExplore, _move: move, MOVE, setPerception, PERC, setSideHook, setPatience, setLook, GAME_TO, setupGo, discIn, nextPossession, varied, randomSetup, HOLD_GAIN, setRisk, VTOP, VCRUISE, VJOG, capOf, RISK, PRIOR_W, rankThrows, think, placed, FIELD, PIDS, LABELS, PLAY, SCENARIOS, STALL, create, advance, snapshot, restore, evalNow, rankOffense, rankDefense, searchThrows, throwTo, release, discPoint, value };
   if (isNode) module.exports = api; else root.UltiGame = api;
 })(typeof window !== 'undefined' ? window : globalThis);

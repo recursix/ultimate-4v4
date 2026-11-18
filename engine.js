@@ -62,6 +62,9 @@
 
   // One-move search: every throw to every receiver and lead spot, scored by
   // Q = P(complete) * V(after the catch). Turnovers count as 0 (possession over).
+  // how usual each throw is in rec play (the thrower's ranking adds PRIOR_W * log(prior)); shared with game.js
+  const PRIOR = { flat: 1, push: 1, float: .97, io: .92, oi: .92, high: .75, hammer: .9, scoober: .9, blade: .85, huck: .95, laser: .95, loft: .93 };
+  const RECV_READ = 0.35;   // s for a receiver to read a throw they weren't already running onto
   function search(SIM, play, st, opts) {
     opts = opts || {};
     if (!NET || st.holder < 0) return null;
@@ -74,14 +77,19 @@
     const lines = [];
     for (let r = 0; r < 4; r++) {
       if (r === st.holder) continue;
-      const R = st.pos[r];
+      const R = st.pos[r], Rv = (st.vel && st.vel[r]) || [0, 0], sp = Math.hypot(Rv[0], Rv[1]);
       const nA = opts.angles || 12;
       for (const rad of [0, 2, 4, 6]) for (let k = 0; k < (rad ? nA : 1); k++) {
-        const a = k * 2 * Math.PI / nA, B = [R[0] + rad * Math.cos(a), R[1] + rad * Math.sin(a)];
+        const a = k * 2 * Math.PI / nA, u = [Math.cos(a), Math.sin(a)], B = [R[0] + rad * u[0], R[1] + rad * u[1]];
         if (B[0] < 0.3 || B[0] > f.L - 0.3 || B[1] < 0.3 || B[1] > f.W - 0.3) continue;
+        // the receiver has to get there: a running receiver isn't thrown to where they were (leads are added by the
+        // game), and a spot off their run needs them to read the throw first (RECV_READ) and turn from their speed
+        if (!rad && sp > 2.5) continue;
+        const along = Rv[0] * u[0] + Rv[1] * u[1], onRun = sp > 2.5 && along > 0.8 * sp;
+        const arrive = rad ? (onRun ? 0.1 : RECV_READ) + SIM.tRunFrom(rad, along) : 0;
+        if (arrive > 3) continue;
         const res = SIM.bestThrow({ A, B, defs, field: f });
         if (!res) continue;
-        const arrive = rad ? 0.1 + SIM.tRun(rad) : 0;
         for (const t of res.all.slice(0, 3)) {
           if (arrive > t.flight + 0.1) continue;
           let v1;
@@ -91,7 +99,7 @@
             const vel = st.vel.map((v, i) => i === r ? [0, 0] : v.slice());
             v1 = value(pos, vel, r, 0);
           }
-          const prior = SIM.TYPES[t.type] ? ({ flat: 1, push: 1, float: .97, io: .92, oi: .92, high: .9, hammer: .9, scoober: .9, blade: .85, huck: .95, laser: .95, loft: .93 })[t.type] : 1;
+          const prior = PRIOR[t.type] || 1;
           lines.push({ kind: 'throw', to: PIDS[r], B, lead: rad, throw: t, p: t.p, vAfter: v1, q: t.p * v1, prior });
         }
       }
@@ -126,7 +134,7 @@
     return { pid, cells, now: value(st.pos, st.vel, st.holder, st.stall), defense: pid[0] === 'D' };
   }
 
-  const api = { load, ready, value, features, stateOf, search, heat };
+  const api = { PRIOR, load, ready, value, features, stateOf, search, heat };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.UltiEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);
